@@ -12,6 +12,8 @@ from typing import Optional, Dict, Any, Tuple, List, Union
 from PIL import Image
 from api_susar.api_utilities import PYTESERRACT_PATH
 
+SUSAR_PATCH_VERSION = "2026-12-29-sendgrid-heuristicas-v9"
+
 
 # -------------------------
 # Regex / Heuristicas
@@ -247,37 +249,83 @@ def _extract_report_id(text: str) -> Optional[str]:
         found.update(m.group(0).upper() for m in re.finditer(expression, text, re.I))
     return next(iter(found)) if len(found) == 1 else None
 
-def _extract_country(text: str) -> Optional[str]:
-    """Toma país solo de 1a. COUNTRY; admite hojas de continuación.
+# Normalización compartida por OCR, texto del PDF y salidas de la IA.
+# Solo aceptar valores observados tras la etiqueta CIOMS 1a. COUNTRY;
+# nunca deducir la nacionalidad desde dirección, nombre de archivo o ID.
+_COUNTRY_ALIASES = {
+    "USA": "UNITED STATES OF AMERICA",
+    "U.S.A.": "UNITED STATES OF AMERICA",
+    "U.S.": "UNITED STATES OF AMERICA",
+    "US": "UNITED STATES OF AMERICA",
+    "UNITED STATES": "UNITED STATES OF AMERICA",
+    "UNITED STATES OF AMERICA": "UNITED STATES OF AMERICA",
+    "UK": "UNITED KINGDOM",
+    "U.K.": "UNITED KINGDOM",
+    "UNITED KINGDOM": "UNITED KINGDOM",
+    "UNITED KINGDOM OF GREAT BRITAIN AND NORTHERN IRELAND": "UNITED KINGDOM",
+    "BRASIL": "BRAZIL",
+    "MÉXICO": "MEXICO",
+    "PERÚ": "PERU",
+}
+_COUNTRY_INVALID = {
+    "UNITED", "CONT", "CONT.", "CONT..", "UNKNOWN", "MASKED",
+    "N/A", "NA", "NOT KNOWN", "NOT AVAILABLE", "NOT REPORTED",
+    "REDACTED", "NONE", "NULL", "COUNTRY", "PATIENT", "TBD",
+    "NOT APPLICABLE", "NOT SPECIFIED", "NOT PROVIDED",
+    "NOT DISCLOSED", "NOT STATED",
+}
+_COUNTRY_BAD_WORDS = re.compile(
+    r"\b(?:CONT(?:INUED|INUATION)?|REPORT|REACTION|MANUFACTURER|"
+    r"PATIENT|COUNTRY|DATE|STUDY|FORM|PAGE)\b", re.I)
+_COUNTRY_LABEL = re.compile(r"(?:^|\n)\s*1\s*a\s*\.\s*COUNTRY\s*:?\s*", re.I)
 
-    No inferir país desde el fabricante, el identificador o una dirección.
+
+def _normalize_country_value(value: Optional[str]) -> Optional[str]:
+    """Normaliza un posible país; si es un fragmento/etiqueta devuelve None.
+
+    No usa lista cerrada de países para no rechazar jurisdicciones legítimas
+    que no estuvieron presentes en el conjunto de pruebas de noviembre.
     """
-    aliases = {
-        "USA": "UNITED STATES OF AMERICA", "U.S.A.": "UNITED STATES OF AMERICA",
-        "UNITED STATES": "UNITED STATES OF AMERICA",
-        "UNITED STATES OF AMERICA": "UNITED STATES OF AMERICA",
-        "UNITED KINGDOM OF GREAT BRITAIN AND NORTHERN IRELAND": "UNITED KINGDOM",
-        "UK": "UNITED KINGDOM", "UNITED KINGDOM": "UNITED KINGDOM",
-        "BRASIL": "BRAZIL", "MÉXICO": "MEXICO", "PERÚ": "PERU",
-    }
-    bad = {"UNITED", "CONT", "CONT.", "CONT..", "UNKNOWN", "MASKED",
-           "N/A", "NOT KNOWN", "NOT AVAILABLE", "NOT REPORTED"}
-    # Buscar TODAS las apariciones: un país partido puede estar completo en
-    # la hoja de continuación, incluso si la primera aparición dice UNITED.
-    for m in re.finditer(r"(?:^|\n)\s*1a\s*\.\s*COUNTRY\s*:?[ \t]*", text, re.I):
-        tail = text[m.end():m.end() + 110]
-        for line in tail.splitlines()[:3]:
-            value = re.sub(r"\s+", " ", line).strip(" .:-\t").upper()
-            if not value:
-                continue
-            if value in bad or re.match(r"\d+[a-d]?\.\s", value):
-                break
-            if not (2 <= len(value) <= 85 and
-                    re.fullmatch(r"[A-ZÀ-Ÿ][A-ZÀ-Ÿ .'-]*", value)):
-                break
-            if re.search(r"(?:CONTINUATION|REPORT|REACTION|MANUFACTURER|PATIENT|COUNTRY)", value):
-                break
-            return aliases.get(value, value)
+    if not isinstance(value, str):
+        return None
+    value = re.sub(r"\s+", " ", value).strip(" :\t\n").upper()
+    # Si el extractor dejó una anotación después de un guion separado,
+    # evaluar solo el valor del campo, no la anotación.
+    value = value.split(" - ", 1)[0].strip()
+    if not value or value in _COUNTRY_INVALID or _COUNTRY_BAD_WORDS.search(value):
+        return None
+    if not (2 <= len(value) <= 85):
+        return None
+    if not re.fullmatch(r"[A-ZÀ-Ÿ][A-ZÀ-Ÿ .'-]*", value):
+        return None
+    return _COUNTRY_ALIASES.get(value, value)
+
+
+def _extract_country(text: str) -> Optional[str]:
+    """Lee el campo explícito 1a. COUNTRY, incluso en continuación.
+
+    Descarta UNITED + Cont.. y permite un país repartido en dos líneas,
+    pero nunca adivina que UNITED significa Estados Unidos o Reino Unido.
+    """
+    for match in _COUNTRY_LABEL.finditer(text):
+        tail = text[match.end():match.end() + 160]
+        lines = [s.strip() for s in tail.splitlines()[:3]]
+        if not lines:
+            continue
+        first = lines[0]
+        if first.upper().strip(" .") == "UNITED" and len(lines) >= 2:
+            second = lines[1].upper().strip(" .")
+            if second in {"STATES", "STATES OF AMERICA", "KINGDOM",
+                          "KINGDOM OF GREAT BRITAIN AND NORTHERN IRELAND"}:
+                combined = _normalize_country_value(first + " " + lines[1])
+                if combined:
+                    return combined
+            # No usar valores de campos siguientes o marcadores Cont..
+            continue
+        candidate = _normalize_country_value(first)
+        if candidate:
+            return candidate
+        # No saltar líneas arbitrariamente: podrían ser datos de otro campo.
     return None
 
 def _date_score(text: str, start: int, end: int, label: str) -> float:
@@ -590,9 +638,10 @@ def _normalize_fields(d: Dict[str, Any]) -> Dict[str, Any]:
         m = REPORT_ID_RE.search(out["id_reporte"])
         out["id_reporte"] = m.group(0) if m else out["id_reporte"].strip()
 
-    # pais upper
+    # Países incompletos no son valores válidos (UNITED, Cont.., UNKNOWN).
+    # Esto también normaliza alias de un modelo sin alterar el contrato JSON.
     if isinstance(out["pais"], str):
-        out["pais"] = out["pais"].strip().upper()
+        out["pais"] = _normalize_country_value(out["pais"])
 
     # reporte trim
     if isinstance(out["reporte"], str):
@@ -606,7 +655,8 @@ VALID_COUNTRIES = {
     "GERMANY", "FRANCE", "ITALY", "NETHERLANDS", "PORTUGAL",
     "JAPAN", "INDIA", "SOUTH KOREA", "SWITZERLAND", "POLAND",
     "AUSTRIA", "SWEDEN", "CZECH REPUBLIC", "HUNGARY", "SINGAPORE",
-    "NEW ZEALAND", "IRELAND", "TURKEY", "TAIWAN", "ISRAEL"
+    "NEW ZEALAND", "IRELAND", "TURKEY", "TAIWAN", "ISRAEL",
+    "GREECE", "ROMANIA"
 }
 
 GENERIC_REPORT_TERMS = {
@@ -1162,24 +1212,12 @@ def _cioms_visual_checkbox_type(page) -> Optional[Dict[str, Any]]:
 
 
 def _cioms_country_from_page(page_text: str) -> Optional[str]:
-    """País del campo explícito 1a, nunca una dirección o inferencia.
+    """Extrae 1a. COUNTRY de texto PDF; comparte la misma regla segura del OCR.
 
-    Devuelve None cuando el valor es una palabra cortada o un indicador de
-    continuación. La búsqueda en hojas siguientes ocurre por separado.
+    Usa siempre una etiqueta 1a, no cartas, fabricante ni jurisdicción del ID.
+    Si aparece UNITED + Cont.. devolver None para consultar continuación.
     """
-    match = re.search(r"(?:^|\n)1a\.\s*COUNTRY\s*(?:\n|:\s*)([^\n]+)", page_text, re.I)
-    if not match:
-        return None
-    country = re.sub(r"\s+", " ", match.group(1)).strip().upper()
-    country = country.split(" - ")[0].strip()
-    if (not (2 <= len(country) <= 85)
-            or not re.fullmatch(r"[A-ZÀ-Ÿ .'-]+", country)
-            or re.search(r"DESCRIBE|REACTION|MANUFACTURER|PATIENT|UNKNOWN|MASKED|\bCONT\b", country, re.I)
-            or country in {"UNITED", "U.S.", "CONT..", "CONT."}):
-        return None
-    if country == "UNITED KINGDOM OF GREAT BRITAIN AND NORTHERN IRELAND":
-        return "UNITED KINGDOM"
-    return country
+    return _extract_country(page_text)
 
 
 def _cioms_continuation_same_report(page_text: str, main_report_id: Optional[str]) -> bool:
@@ -1280,13 +1318,48 @@ def validate_selected_with_evidence(result: Dict[str, Any], evidence: Dict[str, 
             changes.append({"field": field, "previous": current, "corrected": canonical,
                             "source": item["source"], "page": item["page"]})
             result[field] = canonical
-    # Rechazar paises incompletos, aunque procedan del OCR o de la IA.
-    country = str(result.get("pais") or "").strip().upper()
-    if country in {"UNITED", "U.S."}:
-        changes.append({"field": "pais", "previous": result.get("pais"),
-                        "corrected": None, "source": "invalid_incomplete_country", "page": None})
-        result["pais"] = None
+    # Rechazar valores truncados/inválidos también cuando la lectura del PDF
+    # no ha podido aportar evidencia; nunca convertir UNITED en un país.
+    country_raw = result.get("pais")
+    if country_raw is not None:
+        normalized = _normalize_country_value(country_raw)
+        if normalized != country_raw:
+            changes.append({"field": "pais", "previous": country_raw,
+                            "corrected": normalized, "source": "country_normalization",
+                            "page": None})
+            result["pais"] = normalized
     return result, changes
+
+
+def _known_non_cioms_document(input_path: str) -> Optional[str]:
+    """Reconoce SOLO documentos de tipo inequívocamente ajeno a CIOMS.
+
+    No rechaza PDFs escaneados ni formularios desconocidos: en ellos podría
+    existir un CIOMS cuya capa de texto no esté disponible.
+    """
+    if not input_path.lower().endswith(".pdf"):
+        return None
+    try:
+        import fitz
+        with fitz.open(input_path) as doc:
+            if len(doc) < 20:
+                return None
+            # Los manuales suelen tener portada explícita y cientos de páginas.
+            # No se utiliza el nombre de archivo ni el texto de una carta adjunta.
+            cover = doc[0].get_text("text")[:5000]
+            has_brochure_title = bool(re.search(
+                r"\bINVESTIGATOR[’'`]?S?\s+BROCHURE\b", cover, re.I))
+            if has_brochure_title:
+                # Las cartas de presentación CIOMS también mencionan estos
+                # manuales; comprobar el documento completo antes de excluirlo.
+                for page_index in range(min(len(doc), 12)):
+                    if re.search(r"CIOMS\s+FORM", doc[page_index].get_text("text"), re.I):
+                        return None
+                return "investigators_brochure"
+    except Exception:
+        # La validación habitual sigue siendo responsable de tratar PDFs no leíbles.
+        return None
+    return None
 
 
 def procesar_archivo_con_ia(
@@ -1302,12 +1375,12 @@ def procesar_archivo_con_ia(
 ) -> Dict[str, Any]:
     """Procesa OCR/heurísticas y usa IA; ante cualquier error de IA retorna heurísticas."""
     default_text = {
-        "openai": "gpt-4.1-mini",
+        "openai": "gpt-6-luna",
         "gemini": "gemini-3-flash-preview",
         "claude": "claude-3-5-sonnet-latest",
     }
     default_vision = {
-        "openai": "gpt-4.1-mini",
+        "openai": "gpt-6-luna",
         "gemini": "gemini-3-flash-preview",
         "claude": "claude-3-5-sonnet-latest",
     }
@@ -1316,8 +1389,27 @@ def procesar_archivo_con_ia(
     if provider not in default_text:
         raise ValueError("provider inválido. Usa: openai | gemini | claude")
 
+    # Se conserva la configuración de modelos ORIGINAL: el cambio de modelo,
+    # si se desea, se hace editando default_text/default_vision directamente.
     final_model_text = model_text or default_text[provider]
     final_model_vision = model_vision or default_vision[provider]
+
+    # Un manual de investigación no es un reporte SUSAR. No inventar sus campos
+    # llamando al modelo. Mantener siempre el mismo contrato JSON page_1.
+    non_cioms = _known_non_cioms_document(input_path)
+    if non_cioms:
+        empty = {field: None for field in
+                 ("reporte", "id_reporte", "fecha_reporte", "pais", "tipo")}
+        return {
+            "input": input_path, "provider": provider,
+            "ai_status": "skipped_non_cioms", "ai_error": None,
+            "ocr_status": "skipped_non_cioms", "ocr_preview": None,
+            "heuristics": dict(empty), "selected_result": dict(empty),
+            "selected_method": "non_cioms", "cioms_evidence": {},
+            "document_type": non_cioms, "field_corrections": [],
+            "filled_from_heuristics": [],
+            "llm_text": None, "llm_image": None, "llm_text_image": None,
+        }
 
     images = load_images_from_input(input_path, max_pages=max_pages, dpi=dpi)
     ocr_text, ocr_status = try_ocr_multi(images, max_pages_ocr=min(3, len(images)))
@@ -1350,42 +1442,89 @@ def procesar_archivo_con_ia(
 
     prompt = build_extraction_prompt()
 
-    # Todo el tramo de IA está en un solo bloque: el primer error detiene las llamadas restantes.
+    # Conservar respuestas válidas si una llamada falla; alertar incluso si
+    # la extracción final funciona gracias a otra llamada o heurísticas.
+    ai_errors = []
     try:
         provider_client = provider_factory(
             provider,
             model_text=final_model_text,
             model_vision=final_model_vision,
         )
-
+        # Mantener las TRES llamadas originales, sin modos configurables:
+        # texto OCR (cuando existe), imágenes, y texto + imágenes.
+        tasks = []
         if ocr_text:
-            raw = provider_client.text_only(
+            tasks.append(("llm_text", lambda: provider_client.text_only(
                 prompt + "\nMODO SOLO TEXTO: las casillas marcadas no se identifican "
                 "de forma fiable en OCR. Para 'tipo', devuelve null; nunca lo infieras de la narrativa.\n"
-                + "\n\nTEXTO OCR:\n" + ocr_text
-            )
-            res["llm_text"] = _normalize_fields(_extract_json_object(raw))
+                + "\n\nTEXTO OCR:\n" + ocr_text)))
         else:
             res["llm_text"] = {
                 "reporte": None, "id_reporte": None, "fecha_reporte": None,
                 "pais": None, "tipo": None,
             }
-
-        raw = provider_client.image_only(prompt, images)
-        res["llm_image"] = _normalize_fields(_extract_json_object(raw))
-
-        raw = provider_client.text_and_image(prompt, ocr_text or "", images)
-        res["llm_text_image"] = _normalize_fields(_extract_json_object(raw))
-
+        tasks.extend([
+            ("llm_image", lambda: provider_client.image_only(prompt, images)),
+            ("llm_text_image", lambda: provider_client.text_and_image(
+                prompt, ocr_text or "", images)),
+        ])
+        for method, call in tasks:
+            try:
+                raw = call()
+                fields = _normalize_fields(_extract_json_object(raw))
+                res[method] = fields
+                if not any(fields.get(k) for k in
+                           ("reporte", "id_reporte", "fecha_reporte", "pais", "tipo")):
+                    ai_errors.append((method, "EMPTY_RESPONSE", "EmptyResponse", None))
+            except Exception as exc:
+                category = classify_ai_error(exc)
+                # Los mensajes de terceros pueden incluir información sensible:
+                # conservar solamente clase, categoría y estado HTTP.
+                status = getattr(exc, "status_code", None)
+                try:
+                    status = int(status) if status is not None else None
+                except (TypeError, ValueError):
+                    status = None
+                if status is None:
+                    match = re.search(r"\b(401|403|408|429|500|502|503|504)\b", str(exc))
+                    status = int(match.group(1)) if match else None
+                ai_errors.append((method, category, type(exc).__name__, status))
+                # Un error definitivo de cuota/credenciales afectará también
+                # las llamadas restantes: evitar solicitudes inútiles.
+                if category in {"NO_CREDITS", "AUTH_ERROR"}:
+                    break
     except Exception as exc:
+        ai_errors.append(("provider_init", classify_ai_error(exc),
+                          type(exc).__name__, getattr(exc, "status_code", None)))
+
+    if ai_errors:
+        priority = ("NO_CREDITS", "AUTH_ERROR", "RATE_LIMIT", "TIMEOUT",
+                    "OPENAI_ERROR", "EMPTY_RESPONSE")
+        stage, category, exception_name, status = min(
+            ai_errors,
+            key=lambda item: priority.index(item[1]) if item[1] in priority else len(priority))
+        res["ai_error_type"] = category
+        res["ai_error_stage"] = stage
+        res["ai_error_class"] = exception_name
+        res["ai_error_http_status"] = status if isinstance(status, int) else None
+        res["ai_error"] = (
+            f"{exception_name}: {category} (etapa={stage}, http={status or 'N/A'})")
+        res["ai_error_count"] = len(ai_errors)
+
+    has_valid_ai = any(
+        isinstance(res.get(method), dict) and any(res[method].get(k) for k in
+            ("reporte", "id_reporte", "fecha_reporte", "pais", "tipo"))
+        for method in ("llm_text", "llm_image", "llm_text_image")
+    )
+    if not has_valid_ai:
         res["ai_status"] = "failed"
-        res["ai_error"] = f"{type(exc).__name__}: {exc}"
-        res["ai_error_type"] = classify_ai_error(exc)
         res["selected_method"] = "heuristics_fallback"
         res["selected_result"] = heuristic_result
         return res
+    res["ai_status"] = "partial" if ai_errors else "success"
 
-    # Solo se conserva la selección original si todas las llamadas de IA terminaron bien.
+    # Usar cualquier respuesta de IA válida y conservar la validación documental.
     selection = choose_llm_first_result(res) if provider == "openai" else choose_best_result(res)
     res["best_method"] = selection["best_method"]
     res["best_result"] = selection["best_result"]
@@ -1401,7 +1540,6 @@ def procesar_archivo_con_ia(
     # for CLI/debugging, without changing the client-facing JSON schema.
     res["selected_result"], corrections = validate_selected_with_evidence(res.get("selected_result"), cioms_evidence)
     res["field_corrections"].extend(corrections)
-    res["ai_status"] = "success"
     return res
 
 # -------------------------
@@ -1423,12 +1561,12 @@ def main():
 
     # defaults por proveedor
     default_text = {
-        "openai": "gpt-4.1-mini",
+        "openai": "gpt-6-luna",
         "gemini": "gemini-3-flash-preview",
         "claude": "claude-3-5-sonnet-latest",
     }
     default_vision = {
-        "openai": "gpt-4.1-mini",
+        "openai": "gpt-6-luna",
         "gemini": "gemini-3-flash-preview",
         "claude": "claude-3-5-sonnet-latest",
     }

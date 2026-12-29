@@ -6,6 +6,7 @@ from typing import Any, Dict
 
 from api_susar.api.utils.demo_ia import procesar_archivo_con_ia
 from api_susar.api.utils.logger_config import setup_daily_logger
+from api_susar.api.utils.email_alerts import alert_susar_incident
 
 logger = setup_daily_logger()
 
@@ -72,6 +73,35 @@ def procesar_pdf_con_demo(file_storage, provider: str = "openai",
             debug_preprocess=debug_preprocess,
         )
 
+        # Alertas de integridad: conservar los WARNING/ERROR y el JSON habitual.
+        # No imprimir valores clínicos ni listas de campos corregidos.
+        if resultado_demo.get("document_type"):
+            logger.warning("[%s] DOCUMENTO NO CIOMS | archivo=%s | tipo=%s",
+                           execution_id, filename, resultado_demo["document_type"])
+        evidence_error = (resultado_demo.get("cioms_evidence") or {}).get("_error")
+        if evidence_error:
+            alert_susar_incident(category="CIOMS_EVIDENCE_ERROR", stage="validacion_documental",
+                                 execution_id=execution_id, provider=provider,
+                                 exception_class="CIOMSValidationError", detail=str(evidence_error))
+            logger.warning("[%s] VALIDACION CIOMS NO DISPONIBLE | archivo=%s | error=%s",
+                           execution_id, filename, evidence_error)
+
+        # El proveedor puede fallar (429, créditos, timeout, 401, etc.) y aun así
+        # devolver HTTP 200 gracias al fallback. Notificar igualmente.
+        # Avisar también si una de tres llamadas falla, aunque las otras
+        # devuelvan datos y el endpoint termine con HTTP 200.
+        if resultado_demo.get("ai_error") and resultado_demo.get("ai_status") in {"failed", "partial"}:
+            code = resultado_demo.get("ai_error_type") or "PROVIDER_ERROR"
+            stage = resultado_demo.get("ai_error_stage") or "provider"
+            model = resultado_demo.get("model_vision") or "no-disponible"
+            safe_detail = f"modelo={model}; llamada={stage}; estado={resultado_demo.get('ai_status')}"
+            alert_susar_incident(
+                category=code, stage="proveedor_ia", execution_id=execution_id,
+                provider=provider, detail=safe_detail,
+                exception_class=resultado_demo.get("ai_error_class") or "ProviderError",
+                http_status=resultado_demo.get("ai_error_http_status"),
+            )
+
         logger.info("AI status: %s", resultado_demo.get("ai_status"))
         method = resultado_demo.get("selected_method") or "unknown"
         logger.info("Metodo seleccionado: %s", method)
@@ -90,19 +120,40 @@ def procesar_pdf_con_demo(file_storage, provider: str = "openai",
 
         selected = resultado_demo.get("selected_result") or resultado_demo.get("heuristics") or {}
         missing = _missing_fields(selected)
+        # El nombre del PDF no es la fuente de verdad: solo señalar diferencias.
+        # Evita asociar un reporte al expediente equivocado sin alterar la salida.
+        import re
+        id_pattern = r"20\d{2}-\d{4,9}\(\d{1,4}\)"
+        filename_match = re.search(id_pattern, filename)
+        report_match = re.search(id_pattern, str(selected.get("id_reporte") or ""))
+        if filename_match and report_match and filename_match.group() != report_match.group():
+            logger.warning("[%s] ID PDF NO COINCIDE CON NOMBRE | archivo=%s | id_cioms=%s",
+                           execution_id, filename, report_match.group())
+        if (not resultado_demo.get("document_type")
+                and "País" in missing
+                and (resultado_demo.get("cioms_evidence") or {}).get("id_reporte")):
+            logger.warning("[%s] CIOMS SIN PAIS EN RESULTADO | archivo=%s", execution_id, filename)
         fallback = method.startswith("heuristics_fallback")
-        partial = bool(fallback or missing)
+        partial = bool(fallback or missing or resultado_demo.get("ai_status") == "partial"
+                       or resultado_demo.get("document_type"))
         processing_status = "PARTIAL" if partial else "SUCCESS"
 
         logger.info("[%s] FINAL STATUS=%s | method=%s | missing_fields=%s",
                     execution_id, processing_status, method, missing)
 
+        if missing and os.getenv("SUSAR_ALERT_ON_INCOMPLETE", "0").lower() in {"1", "true", "yes", "on"}:
+            alert_susar_incident(category="INCOMPLETE_RESULT", stage="resultado_final",
+                                 execution_id=execution_id, provider=provider,
+                                 detail="Campos faltantes: " + ", ".join(missing))
         if fallback:
             logger.warning("[%s] RESULTADO PARCIAL POR HEURISTICAS | campos_faltantes=%s | motivo=%s",
                            execution_id, missing, resultado_demo.get("ai_error"))
         elif missing:
             logger.warning("[%s] RESULTADO INCOMPLETO | campos_faltantes=%s",
                            execution_id, missing)
+        elif resultado_demo.get("ai_status") == "partial":
+            logger.warning("[%s] IA PARCIAL | metodo=%s | revisar alertas",
+                           execution_id, method)
         else:
             logger.info("[%s] RESULTADO COMPLETO IA | metodo=%s", execution_id, method)
 
@@ -124,8 +175,12 @@ def procesar_pdf_con_demo(file_storage, provider: str = "openai",
 
         logger.info("Respuesta API: %s", response)
         return response
-    except Exception:
+    except Exception as exc:
         logger.exception("[%s] ERROR procesando archivo %s", execution_id, filename)
+        alert_susar_incident(category="UNEXPECTED_EXCEPTION", stage="procesar_pdf_con_demo",
+                             execution_id=execution_id, provider=provider,
+                             detail="Excepcion inesperada; revisar logs por ID de ejecucion",
+                             exception_class=type(exc).__name__)
         raise
     finally:
         try:
